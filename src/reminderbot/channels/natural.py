@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from reminderbot.ai.parser import MessageParser, ParserError
 from reminderbot.ai.schemas import ParsedItem, ParsedMessage
+from reminderbot.channels.ask import QuestionHandler
 from reminderbot.channels.base import Button, Channel, IncomingEvent
 from reminderbot.channels.replies import send_confirmation
 from reminderbot.clock import Clock
@@ -45,8 +46,10 @@ class NaturalLanguage:
         clarifications: ClarificationStore,
         clock: Clock,
         max_input_chars: int,
+        questions: QuestionHandler | None = None,
     ) -> None:
         self._parser = parser  # None when no ANTHROPIC_API_KEY is set
+        self._questions = questions  # the study helper (M6); None = not switched on
         self._reminders = reminders
         self._clarifications = clarifications
         self._clock = clock
@@ -76,15 +79,20 @@ class NaturalLanguage:
             await channel.send_message(event.chat_id, t("ai.unavailable", lang))
             return
 
+        if parsed.intent == "question":
+            # A question goes to the study helper, even while we wait for an answer
+            # to one of our own questions (that one simply stays open).
+            if self._questions is None:
+                await channel.send_message(event.chat_id, t("nl.question_not_yet", lang))
+            else:
+                await self._questions.on_question(event, user, channel, text)
+            return
+
         open_question = await self._clarifications.get(user.id, now)
         titled = [item for item in parsed.items if item.title]
         if open_question is not None and not titled:
             # No new task in the message, so it's the answer to our question.
             await self._answer_typed(event, user, channel, open_question, parsed, text)
-            return
-
-        if parsed.intent == "question":
-            await channel.send_message(event.chat_id, t("nl.question_not_yet", lang))
             return
         if not titled:
             await channel.send_message(event.chat_id, t("nl.not_understood", lang))

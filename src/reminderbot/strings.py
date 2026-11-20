@@ -44,6 +44,8 @@ STRINGS: dict[str, dict[str, str]] = {
             '• "remind me in 2 hours to call my group leader"\n'
             '• "two assignments: stats Friday, physics Monday"\n'
             "I'll remind you 1 day, 3 hours and 30 minutes before each deadline.\n\n"
+            'You can also ask me things, like "what\'s due this week?" or '
+            '"help me plan for Friday\'s quiz".\n\n'
             "Commands:\n"
             "/list - all your reminders (/today, /week for less)\n"
             "/done - mark one as done (no more alerts)\n"
@@ -131,6 +133,11 @@ STRINGS: dict[str, dict[str, str]] = {
             'e.g. "DS assignment due Friday 5pm".'
         ),
         "nl.passed": '"{title}": that time has already passed, so I didn\'t save it.',
+        "ai.limit": (
+            "You've asked {limit} questions today, which is the daily limit. "
+            "I'll be ready for more tomorrow! Reminders still work as usual."
+        ),
+        "ai.refused": "Sorry, I can't help with that one. Try asking something else.",
         "ai.unavailable": (
             "Sorry, I can't read plain messages right now. Please try again in a moment, "
             "or use /remind (type /help for examples)."

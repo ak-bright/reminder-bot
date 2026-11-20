@@ -8,7 +8,9 @@ import anthropic
 from pydantic import ValidationError
 from telegram.ext import Application
 
+from reminderbot.ai.assistant import ClaudeAssistant
 from reminderbot.ai.parser import ClaudeParser
+from reminderbot.channels.ask import QuestionHandler
 from reminderbot.channels.natural import NaturalLanguage
 from reminderbot.channels.router import Router
 from reminderbot.channels.telegram.adapter import TelegramChannel
@@ -17,6 +19,7 @@ from reminderbot.clock import SystemClock
 from reminderbot.config import Settings
 from reminderbot.core.reminders import ReminderService
 from reminderbot.core.users import UserService
+from reminderbot.db.assistant_store import SqlAiQuota, SqlConversationStore
 from reminderbot.db.clarification_store import SqlClarificationStore
 from reminderbot.db.migrate import upgrade_to_latest
 from reminderbot.db.reminder_store import SqlReminderStore
@@ -39,15 +42,20 @@ def load_settings() -> Settings:
         sys.exit(1)
 
 
-def build_parser(settings: Settings) -> ClaudeParser | None:
-    """The AI parser, or None if no API key is set (then only /remind works)."""
+def build_ai(settings: Settings) -> tuple[ClaudeParser, ClaudeAssistant] | tuple[None, None]:
+    """The AI parser and study helper, or (None, None) without an API key.
+
+    Without AI the bot still works, but only with the strict /remind format.
+    """
     key = settings.anthropic_api_key
     if key is None or not key.get_secret_value().strip():
         get_logger(__name__).warning("ai_disabled", reason="ANTHROPIC_API_KEY is not set")
-        return None
-    # 30 s timeout: a parse normally takes a second or two.
-    client = anthropic.AsyncAnthropic(api_key=key.get_secret_value(), timeout=30.0)
-    return ClaudeParser(client, settings.model_parser, settings.ai_max_output_tokens)
+        return None, None
+    # 60 s timeout: a parse takes a second or two, an answer a few seconds.
+    client = anthropic.AsyncAnthropic(api_key=key.get_secret_value(), timeout=60.0)
+    parser = ClaudeParser(client, settings.model_parser, settings.ai_max_output_tokens)
+    assistant = ClaudeAssistant(client, settings.model_assistant, settings.ai_max_output_tokens)
+    return parser, assistant
 
 
 def main() -> None:
@@ -64,12 +72,24 @@ def main() -> None:
     session_factory = create_session_factory(engine)
     users = UserService(SqlUserStore(session_factory, clock), settings.default_timezone)
     reminders = ReminderService(SqlReminderStore(session_factory), clock)
+    parser, assistant = build_ai(settings)
+    questions = None
+    if assistant is not None:
+        questions = QuestionHandler(
+            assistant,
+            reminders,
+            SqlConversationStore(session_factory),
+            SqlAiQuota(session_factory),
+            clock,
+            settings.ai_daily_limit,
+        )
     natural = NaturalLanguage(
-        build_parser(settings),
+        parser,
         reminders,
         SqlClarificationStore(session_factory),
         clock,
         settings.ai_max_input_chars,
+        questions,
     )
     router = Router(users, reminders, natural, clock)
 
