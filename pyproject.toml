@@ -18,6 +18,9 @@ dependencies = [
     "alembic>=1.13",
     "anthropic>=2.11,<3",
     "dateparser>=1.2", # only a second opinion on the dates the AI finds
+    "asyncpg>=0.29", # async Postgres driver (production)
+    "starlette>=0.37", # tiny web app: Telegram webhook + /health (M8)
+    "uvicorn>=0.30", # the web server that runs it
 ]
 
 [project.optional-dependencies]

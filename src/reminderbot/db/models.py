@@ -90,6 +90,7 @@ class Reminder(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
 
     user: Mapped[User] = relationship(back_populates="reminders")
+    course: Mapped[Course | None] = relationship()
     alerts: Mapped[list["Alert"]] = relationship(
         back_populates="reminder", cascade="all, delete-orphan", passive_deletes=True
     )

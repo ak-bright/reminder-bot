@@ -6,6 +6,9 @@ Flow for each message:
   3. Clear items are saved and confirmed straight away.
   4. Unclear items wait in a queue; we ask about them ONE question at a time,
      with buttons, and the user can also type the answer (CLAUDE.md rule 5).
+
+M7 adds forwarded class-group messages, course codes and repeating reminders.
+Photos (channels/photos.py) reuse prepare(), save_draft() and enqueue() from here.
 """
 
 import asyncio
@@ -18,13 +21,22 @@ from reminderbot.channels.ask import QuestionHandler
 from reminderbot.channels.base import Button, Channel, IncomingEvent
 from reminderbot.channels.replies import send_confirmation
 from reminderbot.clock import Clock
-from reminderbot.core.clarify import Clarification, ClarificationStore, PendingReminder
+from reminderbot.core.clarify import Clarification, ClarificationStore, Draft, PendingReminder
 from reminderbot.core.crosscheck import dates_agree, worth_checking
 from reminderbot.core.formatting import format_datetime
 from reminderbot.core.models import ReminderKind
+from reminderbot.core.recurrence import make_rule, occurrence_after
 from reminderbot.core.reminders import ReminderInfo, ReminderService
 from reminderbot.core.users import UserProfile
-from reminderbot.core.when import Ask, Resolved, WhenSpec, describe_choice, resolve
+from reminderbot.core.when import (
+    DEFAULT_TIME,
+    Ask,
+    Resolved,
+    WhenSpec,
+    describe_choice,
+    resolve,
+    time_of_day,
+)
 from reminderbot.logging_setup import get_logger
 from reminderbot.strings import t
 
@@ -73,10 +85,21 @@ class NaturalLanguage:
         now = self._clock.now()
         try:
             now_local = now.astimezone(ZoneInfo(user.timezone))
-            parsed = await self._parser.parse(text, now_local, user.timezone)
+            parsed = await self._parser.parse(
+                text, now_local, user.timezone, forwarded=event.forwarded
+            )
         except ParserError as error:
             log.warning("parse_failed", reason=str(error))
             await channel.send_message(event.chat_id, t("ai.unavailable", lang))
+            return
+
+        titled = [item for item in parsed.items if item.title]
+        if event.forwarded:
+            # A forwarded announcement is never a question to us, nor an answer to ours.
+            if not titled:
+                await channel.send_message(event.chat_id, t("forward.nothing", lang))
+                return
+            await self._handle_new_items(event, user, channel, titled, text)
             return
 
         if parsed.intent == "question":
@@ -89,7 +112,6 @@ class NaturalLanguage:
             return
 
         open_question = await self._clarifications.get(user.id, now)
-        titled = [item for item in parsed.items if item.title]
         if open_question is not None and not titled:
             # No new task in the message, so it's the answer to our question.
             await self._answer_typed(event, user, channel, open_question, parsed, text)
@@ -97,7 +119,7 @@ class NaturalLanguage:
         if not titled:
             await channel.send_message(event.chat_id, t("nl.not_understood", lang))
             return
-        await self._handle_new_items(event, user, channel, titled, text, open_question)
+        await self._handle_new_items(event, user, channel, titled, text)
 
     async def _handle_new_items(
         self,
@@ -106,24 +128,100 @@ class NaturalLanguage:
         channel: Channel,
         items: list[ParsedItem],
         text: str,
-        open_question: Clarification | None,
     ) -> None:
         # dateparser's second opinion only makes sense when the message has one date.
         check_text = text if len(items) == 1 else None
-        waiting = []
+        drafts, waiting, problems = await self.prepare(items, user, check_text, text)
+        for draft in drafts:
+            await self.save_draft(event, user, channel, draft)
+        for problem in problems:
+            await channel.send_message(event.chat_id, problem)
+        await self.enqueue(event, user, channel, waiting)
+
+    async def prepare(
+        self,
+        items: list[ParsedItem],
+        user: UserProfile,
+        check_text: str | None,
+        source_text: str | None,
+    ) -> tuple[list[Draft], list[PendingReminder], list[str]]:
+        """Sort parsed items into: ready to save, needing a question, and messages
+        about items we can't use."""
+        drafts: list[Draft] = []
+        waiting: list[PendingReminder] = []
+        problems: list[str] = []
         for item in items:
             kind = _kind_for(item.when, ReminderKind(item.kind))
+            if item.repeat != "none":
+                result = self._plan_repeat(item, kind, user, source_text)
+                if isinstance(result, Draft):
+                    drafts.append(result)
+                else:
+                    problems.append(result)
+                continue
             plan = await self._plan(item.when, item.confidence, user, check_text)
             if isinstance(plan, Resolved):
-                await self._save(event, user, channel, item.title, kind, plan, text)
+                drafts.append(
+                    Draft(
+                        item.title,
+                        kind,
+                        plan.due_at_utc,
+                        plan.time_defaulted,
+                        source_text,
+                        item.course_code,
+                    )
+                )
             else:
-                waiting.append(_pending(item.title, kind, plan, text))
+                pending = _pending(item.title, kind, plan, source_text, None, item.course_code)
+                waiting.append(pending)
+        return drafts, waiting, problems
 
+    def _plan_repeat(
+        self, item: ParsedItem, kind: ReminderKind, user: UserProfile, source_text: str | None
+    ) -> Draft | str:
+        """A repeating reminder starts at its first occurrence from now. If the day is
+        missing we say so (we don't guess which day "every week" means)."""
+        lang = user.language
+        days = list(item.repeat_days) or ([item.when.weekday] if item.when.weekday else [])
+        if item.repeat == "weekly" and not days:
+            return t("repeat.no_day", lang, title=item.title)
+        try:
+            at = time_of_day(item.when)
+        except ValueError:
+            return t("repeat.bad_time", lang, title=item.title)
+        rule = make_rule(item.repeat, days)
+        first = occurrence_after(rule, at or DEFAULT_TIME, user.timezone, self._clock.now())
+        return Draft(item.title, kind, first, at is None, source_text, item.course_code, rule)
+
+    async def enqueue(
+        self,
+        event: IncomingEvent,
+        user: UserProfile,
+        channel: Channel,
+        waiting: list[PendingReminder],
+    ) -> None:
+        """Add unclear items to the question queue and ask the first question."""
         if not waiting:
             return
         # Keep any older unanswered items first; we never drop a reminder silently.
+        open_question = await self._clarifications.get(user.id, self._clock.now())
         queue = (open_question.queue if open_question else []) + waiting
         await self._ask_next(event, user, channel, queue)
+
+    async def save_draft(
+        self, event: IncomingEvent, user: UserProfile, channel: Channel, draft: Draft
+    ) -> None:
+        await self._save(
+            event,
+            user,
+            channel,
+            draft.title,
+            draft.kind,
+            Resolved(draft.due_at_utc, draft.time_defaulted),
+            draft.source_text,
+            course_code=draft.course_code,
+            recurrence_rule=draft.recurrence_rule,
+        )
 
     async def _answer_typed(
         self,
@@ -153,11 +251,14 @@ class NaturalLanguage:
                 plan,
                 item.source_text,
                 item.edit_reminder_id,
+                course_code=item.course_code,
             )
             await self._ask_next(event, user, channel, rest)
         else:
             # Still not clear: ask again about the same task, with the new options.
-            again = _pending(item.title, kind, plan, item.source_text, item.edit_reminder_id)
+            again = _pending(
+                item.title, kind, plan, item.source_text, item.edit_reminder_id, item.course_code
+            )
             await self._ask_next(event, user, channel, [again, *rest])
 
     # --- a button press -------------------------------------------------------
@@ -188,6 +289,7 @@ class NaturalLanguage:
                     Ask("clarify.past"),
                     item.source_text,
                     item.edit_reminder_id,
+                    item.course_code,
                 )
                 await self._ask_next(event, user, channel, [again, *rest])
                 return
@@ -200,6 +302,7 @@ class NaturalLanguage:
                 chosen,
                 item.source_text,
                 item.edit_reminder_id,
+                course_code=item.course_code,
             )
         else:
             log.warning("bad_clarify_button", data_len=len(data))
@@ -258,12 +361,20 @@ class NaturalLanguage:
         when: Resolved,
         source_text: str | None,
         edit_id: int | None = None,
+        course_code: str | None = None,
+        recurrence_rule: str | None = None,
     ) -> None:
         """Save a new reminder, or (with edit_id) move an existing one to the new time."""
         try:
             if edit_id is None:
                 saved = await self._reminders.create(
-                    user.id, title, when.due_at_utc, kind, source_text=source_text
+                    user.id,
+                    title,
+                    when.due_at_utc,
+                    kind,
+                    source_text=source_text,
+                    course_code=course_code,
+                    recurrence_rule=recurrence_rule,
                 )
             else:
                 saved = await self._reminders.edit_due(user.id, edit_id, when.due_at_utc)
@@ -316,6 +427,7 @@ def _pending(
     ask: Ask,
     source_text: str | None,
     edit_reminder_id: int | None = None,
+    course_code: str | None = None,
 ) -> PendingReminder:
     return PendingReminder(
         title=title,
@@ -325,4 +437,5 @@ def _pending(
         choices=ask.choices,
         source_text=source_text,
         edit_reminder_id=edit_reminder_id,
+        course_code=course_code,
     )

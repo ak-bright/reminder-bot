@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from reminderbot.core.when import WhenSpec
+from reminderbot.core.when import Weekday, WhenSpec
 
 
 class ParsedItem(BaseModel):
@@ -25,6 +25,31 @@ class ParsedItem(BaseModel):
     confidence: float = Field(
         description="0.0-1.0: how sure you are that you described the day the student meant. "
         "A missing time is NOT a reason for low confidence (we default to 8:00 AM)."
+    )
+    # M7. These have defaults, so older code and tests that leave them out still work.
+    course_code: str | None = Field(
+        default=None,
+        description='The course code if one is written, e.g. "DCIT 201" or "UGRC 150". '
+        "Only a real code (letters + 3 digits), never a course name.",
+    )
+    repeat: Literal["none", "daily", "weekly"] = Field(
+        default="none",
+        description='"weekly" for "every Monday" / a weekly lecture, "daily" for '
+        '"every day". "none" for a one-off task.',
+    )
+    repeat_days: list[Weekday] = Field(
+        default_factory=list,
+        description='For weekly: the days, e.g. ["tuesday", "thursday"] for '
+        '"every Tue and Thu". Empty otherwise.',
+    )
+
+
+class PhotoTasks(BaseModel):
+    """What the vision model finds in a photo (M7)."""
+
+    items: list[ParsedItem] = Field(
+        description="One entry per task, class or deadline visible in the photo. "
+        "Empty if there are none."
     )
 
 

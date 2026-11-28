@@ -4,15 +4,20 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reminderbot.ai.parser import ParserError
-from reminderbot.ai.schemas import ParsedMessage
+from reminderbot.ai.schemas import ParsedItem, ParsedMessage
 from reminderbot.channels.base import Button, Channel
 from reminderbot.channels.natural import NaturalLanguage
-from reminderbot.channels.router import Router
+from reminderbot.channels.photos import PhotoHandler
+from reminderbot.channels.router import Router, StudentFeatures
 from reminderbot.clock import FakeClock
 from reminderbot.core.reminders import ReminderService
 from reminderbot.core.users import UserService
+from reminderbot.db.assistant_store import SqlAiQuota
 from reminderbot.db.base import Base
 from reminderbot.db.clarification_store import SqlClarificationStore
+from reminderbot.db.course_store import SqlCourseStore
+from reminderbot.db.digest_store import SqlDigestStore
+from reminderbot.db.photo_store import SqlPhotoConfirmStore
 from reminderbot.db.reminder_store import SqlReminderStore
 from reminderbot.db.session import create_engine, create_session_factory
 from reminderbot.db.user_store import SqlUserStore
@@ -31,6 +36,11 @@ class FakeChannel(Channel):
 
     async def send_buttons(self, chat_id: str, text: str, buttons: list[list[Button]]) -> None:
         self.sent.append({"chat_id": chat_id, "text": text, "buttons": buttons})
+
+    async def send_document(self, chat_id: str, filename: str, data: bytes, caption: str) -> None:
+        self.sent.append(
+            {"chat_id": chat_id, "text": caption, "buttons": None, "file": (filename, data)}
+        )
 
     @property
     def last(self) -> dict:
@@ -67,9 +77,13 @@ class FakeParser:
     def __init__(self) -> None:
         self.answers: list[ParsedMessage | ParserError] = []
         self.calls: list[str] = []
+        self.forwarded: list[bool] = []
 
-    async def parse(self, text: str, now_local: datetime, timezone: str) -> ParsedMessage:
+    async def parse(
+        self, text: str, now_local: datetime, timezone: str, forwarded: bool = False
+    ) -> ParsedMessage:
         self.calls.append(text)
+        self.forwarded.append(forwarded)
         answer = self.answers.pop(0)
         if isinstance(answer, ParserError):
             raise answer
@@ -87,11 +101,49 @@ def natural(parser, reminders, session_factory, clock) -> NaturalLanguage:
     return NaturalLanguage(parser, reminders, store, clock, max_input_chars=2000)
 
 
+class FakePhotoReader:
+    """Stands in for the vision model: returns the items a test queued up."""
+
+    def __init__(self) -> None:
+        self.answers: list[list[ParsedItem] | Exception] = []
+        self.calls: list[tuple[bytes, str, str]] = []
+
+    async def read(
+        self, image: bytes, media_type: str, caption: str, now_local: datetime, timezone: str
+    ) -> list[ParsedItem]:
+        self.calls.append((image, media_type, caption))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+@pytest.fixture
+def photo_reader() -> FakePhotoReader:
+    return FakePhotoReader()
+
+
 @pytest.fixture
 def router(
-    users: UserService, reminders: ReminderService, natural: NaturalLanguage, clock: FakeClock
+    users: UserService,
+    reminders: ReminderService,
+    natural: NaturalLanguage,
+    clock: FakeClock,
+    session_factory,
+    photo_reader: FakePhotoReader,
 ) -> Router:
-    return Router(users, reminders, natural, clock)
+    photos = PhotoHandler(
+        photo_reader,
+        natural,
+        SqlPhotoConfirmStore(session_factory),
+        SqlAiQuota(session_factory),
+        clock,
+        daily_limit=30,
+    )
+    student = StudentFeatures(
+        SqlCourseStore(session_factory), SqlDigestStore(session_factory), photos
+    )
+    return Router(users, reminders, natural, clock, student)
 
 
 # --- Database -------------------------------------------------------------------

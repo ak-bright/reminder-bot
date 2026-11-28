@@ -43,7 +43,11 @@ STRINGS: dict[str, dict[str, str]] = {
             '• "quiz on chapter 4 next Tuesday morning"\n'
             '• "remind me in 2 hours to call my group leader"\n'
             '• "two assignments: stats Friday, physics Monday"\n'
+            '• "DCIT 201 lecture every Monday and Wednesday 10am"\n'
             "I'll remind you 1 day, 3 hours and 30 minutes before each deadline.\n\n"
+            "📷 Send a photo of a whiteboard, timetable or assignment sheet and I'll "
+            "find the tasks in it.\n"
+            "↪️ Forward an announcement from your class group and I'll pick out the deadlines.\n\n"
             'You can also ask me things, like "what\'s due this week?" or '
             '"help me plan for Friday\'s quiz".\n\n'
             "Commands:\n"
@@ -51,6 +55,9 @@ STRINGS: dict[str, dict[str, str]] = {
             "/done - mark one as done (no more alerts)\n"
             "/edit - change the time of one\n"
             "/delete - delete one\n"
+            "/courses - your courses (e.g. /courses DCIT 201)\n"
+            "/digest - a summary every morning (e.g. /digest 7:00)\n"
+            "/export - get a calendar file for Google Calendar\n"
             "/remind <when> | <what> - the strict format, for example\n"
             "   /remind 2026-11-21 17:00 | DS assignment\n"
             "   /remind tomorrow 9:00 | Quiz on chapter 4\n"
@@ -109,6 +116,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "menu.edit": "Change the time of a reminder",
         "menu.delete": "Delete a reminder",
         "menu.remind": "Add a reminder in the strict format",
+        "menu.courses": "Your courses and their reminders",
+        "menu.digest": "Set up a daily morning summary",
+        "menu.export": "Calendar file for Google Calendar",
         "menu.timezone": "Change your timezone",
         "menu.help": "What I can do",
         # /done, /delete, /edit and the buttons under alerts
@@ -116,6 +126,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "pick.delete": "Which one should I delete?",
         "pick.edit": "Which one do you want to change?",
         "done.ok": '✅ Well done! "{title}" is marked done. No more reminders for it.',
+        "done.ok_repeating": (
+            '✅ Well done! "{title}" is done for this time. The next one is {next}.\n'
+            "(To stop it for good, use /delete.)"
+        ),
         "snooze.ok": 'OK, I\'ll remind you about "{title}" again on {when}.',
         "reminder.gone": "That reminder is already done or deleted.",
         "edit.ask": (
@@ -157,6 +171,95 @@ STRINGS: dict[str, dict[str, str]] = {
         "clarify.cancelled": 'OK, I won\'t save "{title}".',
         "clarify.didnt_get": "Sorry, I didn't catch a day or time in that.",
         "clarify.expired": "That question has expired. Please send the reminder again.",
+        # repeating reminders (M7)
+        "remind.repeats": "🔁 Repeats {repeat}.",
+        "repeat.daily": "every day",
+        "repeat.weekly": "every {days}",
+        "repeat.no_day": (
+            '"{title}": which day of the week does it repeat on? '
+            'Send it again with the day, for example "every Monday 8am".'
+        ),
+        "repeat.bad_time": (
+            '"{title}": I couldn\'t read the time. Send it again, for example "every Monday 8am".'
+        ),
+        "weekday.monday": "Monday",
+        "weekday.tuesday": "Tuesday",
+        "weekday.wednesday": "Wednesday",
+        "weekday.thursday": "Thursday",
+        "weekday.friday": "Friday",
+        "weekday.saturday": "Saturday",
+        "weekday.sunday": "Sunday",
+        # forwarded messages (M7)
+        "forward.nothing": (
+            "I read the forwarded message but couldn't find a task with a date in it."
+        ),
+        # photos (M7)
+        "photo.reading": "📷 Reading your photo…",
+        "photo.not_available": (
+            "Sorry, I can't read photos on this bot. Type the task and the time instead."
+        ),
+        "photo.too_big": "That image is too big for me (max 5 MB). Please send a smaller one.",
+        "photo.failed": (
+            "Sorry, I couldn't read that photo right now. Please try again in a moment, "
+            "or type the tasks."
+        ),
+        "photo.refused": "Sorry, I can't help with that photo.",
+        "photo.nothing": (
+            "I couldn't find any tasks with dates in that photo. "
+            "Try a clearer photo, or type the task and the time."
+        ),
+        "photo.found": "📷 I found {count} task(s) in the photo:",
+        "photo.item_unclear": "{title} - I'll ask you about the date",
+        "photo.confirm": "Shall I save them?",
+        "photo.cancelled": "OK, I didn't save anything from the photo.",
+        "photo.expired": "That photo has expired. Please send it again.",
+        "button.save_all": "✅ Save all",
+        # /courses (M7)
+        "courses.empty": (
+            "You have no courses yet. Mention a course code in a message, "
+            'e.g. "DCIT 201 assignment due Friday", and I\'ll tag it.\n'
+            "Or add one: /courses add DCIT 201 Data Structures"
+        ),
+        "courses.header": "📚 Your courses:",
+        "courses.item": "• {code}{name} ({count} active)",
+        "courses.hint": (
+            "See one course: /courses DCIT 201\n"
+            "Add: /courses add DCIT 201 Data Structures · Remove: /courses remove DCIT 201"
+        ),
+        "courses.bad_code": (
+            "I need a course code like DCIT 201 or UGRC 150, "
+            "for example: /courses add DCIT 201 Data Structures"
+        ),
+        "courses.added": "Saved {code}. Mention it in a message and I'll tag the reminder.",
+        "courses.removed": "Removed {code}. Its reminders are still there, just without the tag.",
+        "courses.unknown": "You don't have a course called {code}. Type /courses to see yours.",
+        "courses.none_due": "Nothing active for {code}. 🎉",
+        "courses.show_header": "📚 {code}:",
+        # /digest (M7)
+        "digest.status_off": (
+            "The daily digest is off. Pick a time and I'll send you a summary of what's "
+            "due every morning (or type e.g. /digest 6:30):"
+        ),
+        "digest.status_on": "Your daily digest comes at {time}. Change it, or switch it off:",
+        "digest.button_off": "Off",
+        "digest.bad_time": 'I couldn\'t read "{value}" as a time. Try /digest 7:00 or /digest off.',
+        "digest.saved": "Done! I'll send you a summary every day at {time}.",
+        "digest.turned_off": "OK, no more daily digest. Turn it back on with /digest.",
+        "digest.hello": "☀️ Good morning, {name}! Here's your summary:",
+        "digest.nothing": "Nothing due in the next 7 days. 🎉 Enjoy your day!",
+        "digest.overdue": "⚠️ Overdue:",
+        "digest.today": "📅 Today:",
+        "digest.week": "🗓 Coming up this week:",
+        "digest.item": "• {title} - {when}",
+        "digest.free_today": "Nothing due today. A good day to get ahead! 💪",
+        # /export (M7)
+        "export.empty": "You have no active reminders to export.",
+        "export.caption": (
+            "📅 Your {count} reminder(s) as a calendar file.\n"
+            "Google Calendar: open calendar.google.com on a computer, then "
+            "Settings → Import & export → Import, and pick this file. "
+            "On a phone, opening the file adds it to most calendar apps."
+        ),
         # alerts sent by the scheduler
         "alert.deadline": "⏰ Reminder: {title}\nDue {due} (in {left}).",
         "alert.deadline_passed": "⏰ Reminder: {title}\nIt was due {due}.",
@@ -175,6 +278,10 @@ STRINGS: dict[str, dict[str, str]] = {
             "For now, use /remind (type /help for examples)."
         ),
         "command.unknown": "I don't know that command. Try /help.",
+        "message.unsupported": (
+            "Sorry, I can only read text messages and photos. "
+            'Type what\'s due, e.g. "DS assignment due Friday 5pm", or send a photo of it.'
+        ),
         "error.generic": "Sorry, something went wrong on my side. Please try again in a moment.",
     },
 }

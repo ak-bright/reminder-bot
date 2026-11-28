@@ -27,7 +27,7 @@ class SqlClarificationStore:
             row = await PendingActionRepo(session).find(user_id, KIND, now)
             if row is None:
                 return None
-            queue = [_from_json(item) for item in row.payload.get("queue", [])]
+            queue = [pending_from_json(item) for item in row.payload.get("queue", [])]
             return Clarification(token=row.payload["token"], queue=queue) if queue else None
 
     async def replace(
@@ -39,14 +39,14 @@ class SqlClarificationStore:
             result = None
             if queue:
                 token = secrets.token_urlsafe(6)  # 8 characters, keeps buttons short
-                payload = {"token": token, "queue": [_to_json(item) for item in queue]}
+                payload = {"token": token, "queue": [pending_to_json(item) for item in queue]}
                 await repo.add(user_id, KIND, payload, expires_at)
                 result = Clarification(token=token, queue=queue)
             await session.commit()
             return result
 
 
-def _to_json(item: PendingReminder) -> dict[str, Any]:
+def pending_to_json(item: PendingReminder) -> dict[str, Any]:
     return {
         "title": item.title,
         "kind": str(item.kind),
@@ -57,10 +57,11 @@ def _to_json(item: PendingReminder) -> dict[str, Any]:
         ],
         "source_text": item.source_text,
         "edit_reminder_id": item.edit_reminder_id,
+        "course_code": item.course_code,
     }
 
 
-def _from_json(data: dict[str, Any]) -> PendingReminder:
+def pending_from_json(data: dict[str, Any]) -> PendingReminder:
     return PendingReminder(
         title=data["title"],
         kind=ReminderKind(data["kind"]),
@@ -71,4 +72,5 @@ def _from_json(data: dict[str, Any]) -> PendingReminder:
         ],
         source_text=data.get("source_text"),
         edit_reminder_id=data.get("edit_reminder_id"),
+        course_code=data.get("course_code"),
     )

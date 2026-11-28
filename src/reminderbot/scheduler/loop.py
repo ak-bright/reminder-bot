@@ -15,11 +15,12 @@ acceptable, a missed reminder is not.
 """
 
 from asyncio import sleep
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from reminderbot.channels.base import Channel
+from reminderbot.channels.base import Channel, PermanentSendError
 from reminderbot.channels.replies import alert_buttons
 from reminderbot.clock import Clock
 from reminderbot.core.formatting import format_datetime, format_duration
@@ -49,11 +50,14 @@ class Scheduler:
         channels: dict[str, Channel],
         clock: Clock,
         interval_seconds: float = 30,
+        jobs: list[Callable[[], Awaitable[object]]] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._channels = channels  # e.g. {"telegram": TelegramChannel(...)}
         self._clock = clock
         self._interval = interval_seconds
+        # Extra work done after the alerts on every tick (M7: repeating reminders, digests).
+        self._jobs = jobs or []
 
     async def run_forever(self) -> None:
         """Tick every `interval_seconds` until the task is cancelled (bot shutdown)."""
@@ -76,6 +80,12 @@ class Scheduler:
         for alert_id in alert_ids:
             if await self._process(alert_id, now, stale_before):
                 sent += 1
+
+        for job in self._jobs:
+            try:
+                await job()
+            except Exception:  # noqa: BLE001 - a broken job must not stop the alerts
+                log.exception("scheduler_job_failed")
         return sent
 
     async def _process(self, alert_id: int, now: datetime, stale_before: datetime) -> bool:
@@ -100,7 +110,9 @@ class Scheduler:
             try:
                 await self._send(alert, now)
             except Exception as exc:  # noqa: BLE001 - any send error means "try again later"
-                retry_at = self._retry_time(alert.attempts, now)
+                # ...unless trying again can't help (e.g. the user blocked the bot).
+                permanent = isinstance(exc, PermanentSendError)
+                retry_at = None if permanent else self._retry_time(alert.attempts, now)
                 await alerts.record_failure(alert, type(exc).__name__, retry_at)
                 await session.commit()
                 log.warning(
@@ -137,11 +149,12 @@ class Scheduler:
 def alert_text(alert: Alert, now: datetime) -> str:
     reminder = alert.reminder
     user = reminder.user
+    title = f"[{reminder.course.code}] {reminder.title}" if reminder.course else reminder.title
     if reminder.kind == ReminderKind.AT_TIME:
-        return t("alert.at_time", user.language, title=reminder.title)
+        return t("alert.at_time", user.language, title=title)
 
     due = format_datetime(reminder.due_at_utc, user.timezone)
     if reminder.due_at_utc <= now:  # a late retry can arrive after the deadline
-        return t("alert.deadline_passed", user.language, title=reminder.title, due=due)
+        return t("alert.deadline_passed", user.language, title=title, due=due)
     left = format_duration(reminder.due_at_utc - now, user.language)
-    return t("alert.deadline", user.language, title=reminder.title, due=due, left=left)
+    return t("alert.deadline", user.language, title=title, due=due, left=left)

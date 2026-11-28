@@ -10,7 +10,8 @@ from typing import Protocol
 import anthropic
 
 from reminderbot.ai.prompts import PARSER_SYSTEM, parser_user_content
-from reminderbot.ai.schemas import ParsedMessage
+from reminderbot.ai.schemas import ParsedItem, ParsedMessage
+from reminderbot.core.courses import normalize_course_code
 from reminderbot.logging_setup import get_logger
 
 log = get_logger(__name__)
@@ -25,7 +26,11 @@ class ParserError(Exception):
 class MessageParser(Protocol):
     """What the bot needs. Tests pass a fake that returns ready-made answers."""
 
-    async def parse(self, text: str, now_local: datetime, timezone: str) -> ParsedMessage: ...
+    async def parse(
+        self, text: str, now_local: datetime, timezone: str, forwarded: bool = False
+    ) -> ParsedMessage:
+        """`forwarded`: the student forwarded this from a class group chat (M7)."""
+        ...
 
 
 class ClaudeParser:
@@ -34,15 +39,16 @@ class ClaudeParser:
         self._model = model
         self._max_output_tokens = max_output_tokens
 
-    async def parse(self, text: str, now_local: datetime, timezone: str) -> ParsedMessage:
+    async def parse(
+        self, text: str, now_local: datetime, timezone: str, forwarded: bool = False
+    ) -> ParsedMessage:
+        content = parser_user_content(text, now_local, timezone, forwarded)
         try:
             response = await self._client.messages.parse(
                 model=self._model,
                 max_tokens=self._max_output_tokens,
                 system=PARSER_SYSTEM,
-                messages=[
-                    {"role": "user", "content": parser_user_content(text, now_local, timezone)}
-                ],
+                messages=[{"role": "user", "content": content}],
                 output_format=ParsedMessage,
                 # Parsing is easy, so think as little as possible (cheaper and faster).
                 output_config={"effort": "low"},
@@ -77,9 +83,19 @@ def clean(parsed: ParsedMessage) -> ParsedMessage:
     """Final checks on the model's answer before the rest of the bot uses it."""
     if parsed.intent != "reminder":
         return ParsedMessage(intent=parsed.intent, items=[])
-    items = []
-    for item in parsed.items[:MAX_ITEMS]:
-        title = " ".join(item.title.split())[:200]  # tidy spaces, respect the DB limit
-        confidence = min(max(item.confidence, 0.0), 1.0)
-        items.append(item.model_copy(update={"title": title, "confidence": confidence}))
-    return ParsedMessage(intent="reminder", items=items)
+    return ParsedMessage(intent="reminder", items=clean_items(parsed.items))
+
+
+def clean_items(items: list[ParsedItem]) -> list[ParsedItem]:
+    """Tidy each item (used for typed messages and photos alike)."""
+    cleaned = []
+    for item in items[:MAX_ITEMS]:
+        update = {
+            "title": " ".join(item.title.split())[:200],  # tidy spaces, respect the DB limit
+            "confidence": min(max(item.confidence, 0.0), 1.0),
+            # Only something that really looks like a course code becomes a course.
+            "course_code": normalize_course_code(item.course_code),
+            "repeat_days": list(dict.fromkeys(item.repeat_days)),  # no duplicate days
+        }
+        cleaned.append(item.model_copy(update=update))
+    return cleaned

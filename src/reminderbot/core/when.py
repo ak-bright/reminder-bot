@@ -121,6 +121,14 @@ class _Unclear(Exception):
     """The AI gave something we can't use (e.g. time "25:99"), so we ask the user."""
 
 
+def time_of_day(spec: WhenSpec) -> time | None:
+    """The clock time asked for, or None if none was given. ValueError if it's invalid."""
+    try:
+        return _time_of_day(spec)
+    except _Unclear:
+        raise ValueError("invalid time") from None
+
+
 def _time_of_day(spec: WhenSpec) -> time | None:
     """The clock time asked for, or None if none was given."""
     if spec.time:

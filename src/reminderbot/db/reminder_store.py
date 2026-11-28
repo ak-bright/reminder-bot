@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from reminderbot.core.models import ReminderKind, ReminderStatus
 from reminderbot.core.reminders import NewReminder, ReminderInfo, SavedReminder
 from reminderbot.db.models import Reminder
-from reminderbot.db.repositories import AlertRepo, ReminderRepo
+from reminderbot.db.repositories import AlertRepo, CourseRepo, ReminderRepo
 
 
 class SqlReminderStore:
@@ -16,6 +16,11 @@ class SqlReminderStore:
 
     async def create(self, reminder: NewReminder) -> SavedReminder:
         async with self._session_factory() as session:
+            course = None
+            if reminder.course_code:
+                course = await CourseRepo(session).get_or_create(
+                    reminder.user_id, reminder.course_code
+                )
             row = await ReminderRepo(session).add(
                 reminder.user_id,
                 reminder.title,
@@ -23,9 +28,12 @@ class SqlReminderStore:
                 kind=reminder.kind,
                 alert_offsets=reminder.alert_offsets,
                 source_text=reminder.source_text,
+                course_id=course.id if course else None,
+                recurrence_rule=reminder.recurrence_rule,
             )
+            row.course = course  # so _saved() can read the code without another query
             await AlertRepo(session).add_many(row.id, reminder.alert_times)
-            await session.commit()  # reminder and alerts are saved together
+            await session.commit()  # course, reminder and alerts are saved together
             return _saved(row, reminder.alert_times)
 
     async def delete(self, user_id: int, reminder_id: int) -> bool:
@@ -59,6 +67,14 @@ class SqlReminderStore:
     ) -> list[ReminderInfo]:
         async with self._session_factory() as session:
             rows = await ReminderRepo(session).list_active(user_id, due_before=due_before)
+            return [_info(row) for row in rows]
+
+    async def list_for_course(self, user_id: int, course_code: str) -> list[ReminderInfo]:
+        async with self._session_factory() as session:
+            course = await CourseRepo(session).get_by_code(user_id, course_code)
+            if course is None:
+                return []
+            rows = await ReminderRepo(session).list_active(user_id, course_id=course.id)
             return [_info(row) for row in rows]
 
     async def add_alert(
@@ -95,7 +111,14 @@ async def _active(session: AsyncSession, user_id: int, reminder_id: int) -> Remi
 
 
 def _info(row: Reminder) -> ReminderInfo:
-    return ReminderInfo(row.id, row.title, row.due_at_utc, ReminderKind(row.kind))
+    return ReminderInfo(
+        row.id,
+        row.title,
+        row.due_at_utc,
+        ReminderKind(row.kind),
+        course_code=row.course.code if row.course else None,
+        recurrence_rule=row.recurrence_rule,
+    )
 
 
 def _saved(row: Reminder, alert_times: list[datetime]) -> SavedReminder:
@@ -105,4 +128,6 @@ def _saved(row: Reminder, alert_times: list[datetime]) -> SavedReminder:
         due_at_utc=row.due_at_utc,
         kind=ReminderKind(row.kind),
         alert_times=list(alert_times),
+        course_code=row.course.code if row.course else None,
+        recurrence_rule=row.recurrence_rule,
     )

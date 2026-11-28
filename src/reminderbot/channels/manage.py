@@ -14,6 +14,7 @@ from reminderbot.channels.replies import (
     EDIT_PREFIX,
     SNOOZE_HOUR_PREFIX,
     SNOOZE_TOMORROW_PREFIX,
+    display_title,
 )
 from reminderbot.clock import Clock
 from reminderbot.core.formatting import format_datetime
@@ -55,17 +56,24 @@ class ReminderCommands:
         lang = user.language
         if not items:
             return t(f"list.empty.{which}", lang)
+        return "\n".join([t(f"list.header.{which}", lang), *self.list_lines(items, user)])
+
+    def list_lines(self, items: list[ReminderInfo], user: UserProfile) -> list[str]:
+        """'1. [DCIT 201] Assignment - Fri 21 Nov, 5:00 PM' lines (also used by /courses)."""
+        lang = user.language
         now = self._clock.now()
-        lines = [t(f"list.header.{which}", lang)]
+        lines = []
         for number, item in enumerate(items[:MAX_SHOWN], start=1):
             due = format_datetime(item.due_at_utc, user.timezone)
-            line = t("list.item", lang, n=number, title=item.title, due=due)
+            line = t("list.item", lang, n=number, title=display_title(item), due=due)
+            if item.recurrence_rule:
+                line += " 🔁"
             if item.is_overdue(now):
                 line += " " + t("list.overdue", lang)
             lines.append(line)
         if len(items) > MAX_SHOWN:
             lines.append(t("list.more", lang, count=len(items) - MAX_SHOWN))
-        return "\n".join(lines)
+        return lines
 
     # --- /done, /delete, /edit: "which one?" ----------------------------------------
 
@@ -116,12 +124,19 @@ class ReminderCommands:
     async def _done(
         self, event: IncomingEvent, user: UserProfile, channel: Channel, reminder_id: int
     ) -> None:
-        info = await self._reminders.done(user.id, reminder_id)
-        if info is None:
+        result = await self._reminders.done(user.id, reminder_id, user.timezone)
+        if result is None:
             await channel.send_message(event.chat_id, t("reminder.gone", user.language))
             return
-        log.info("reminder_done", reminder_id=reminder_id)
-        await channel.send_message(event.chat_id, t("done.ok", user.language, title=info.title))
+        repeating = result.next_due_utc is not None
+        log.info("reminder_done", reminder_id=reminder_id, repeating=repeating)
+        if repeating:
+            # A repeating reminder isn't finished: say when the next one is.
+            nxt = format_datetime(result.next_due_utc, user.timezone)
+            text = t("done.ok_repeating", user.language, title=result.info.title, next=nxt)
+        else:
+            text = t("done.ok", user.language, title=result.info.title)
+        await channel.send_message(event.chat_id, text)
 
     async def _delete(
         self, event: IncomingEvent, user: UserProfile, channel: Channel, reminder_id: int

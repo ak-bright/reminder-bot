@@ -1,0 +1,11 @@
+# Keep secrets, local data and caches out of the image.
+.env
+*.db
+.venv/
+.git/
+.github/
+.pytest_cache/
+.ruff_cache/
+**/__pycache__/
+*.egg-info/
+tests/

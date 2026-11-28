@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
+from reminderbot.channels.base import PermanentSendError
 from reminderbot.core.models import AlertStatus, ReminderKind, ReminderStatus
 from reminderbot.core.reminders import ReminderService
 from reminderbot.db.models import Alert, Reminder, User
@@ -326,3 +327,21 @@ async def test_run_forever_keeps_going_after_a_failed_tick(session_factory, cloc
     with pytest.raises(asyncio.CancelledError):
         await scheduler.run_forever()
     assert len(ticks) == 3 and sleeps == [30, 30, 30]
+
+
+class BlockedChannel(FakeChannel):
+    """The user blocked the bot: sending can never work."""
+
+    async def send_buttons(self, chat_id: str, text: str, buttons) -> None:
+        raise PermanentSendError("Forbidden")
+
+
+async def test_blocked_user_is_not_retried(session_factory, clock):
+    # M8: retrying can't help, so the alert fails at once instead of after 5 tries.
+    await add_reminder(session_factory, clock, timedelta(hours=1))
+    scheduler = make_scheduler(session_factory, BlockedChannel(), clock)
+    clock.advance(minutes=30)
+    await scheduler.tick()
+    [alert] = await alerts(session_factory)
+    assert alert.status == AlertStatus.FAILED and alert.attempts == 1
+    assert alert.last_error == "PermanentSendError"

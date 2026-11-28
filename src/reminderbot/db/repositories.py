@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -56,8 +56,38 @@ class CourseRepo:
         return course
 
     async def list_for_user(self, user_id: int) -> Sequence[Course]:
-        query = select(Course).where(Course.user_id == user_id).order_by(Course.name)
+        query = select(Course).where(Course.user_id == user_id).order_by(Course.code)
         return (await self._session.scalars(query)).all()
+
+    async def get_by_code(self, user_id: int, code: str) -> Course | None:
+        query = select(Course).where(Course.user_id == user_id, Course.code == code)
+        return await self._session.scalar(query)
+
+    async def get_or_create(self, user_id: int, code: str, name: str | None = None) -> Course:
+        """The user's course with this code, created (named after the code) if new."""
+        course = await self.get_by_code(user_id, code)
+        return course or await self.add(user_id, name or code, code)
+
+    async def delete(self, course: Course) -> None:
+        # Untag its reminders ourselves too: ON DELETE SET NULL needs foreign keys on.
+        await self._session.execute(
+            update(Reminder).where(Reminder.course_id == course.id).values(course_id=None)
+        )
+        await self._session.delete(course)
+        await self._session.flush()
+
+    async def count_active(self, user_id: int) -> dict[int, int]:
+        """{course_id: number of active reminders} for the user's tagged reminders."""
+        query = (
+            select(Reminder.course_id, func.count())
+            .where(
+                Reminder.user_id == user_id,
+                Reminder.status == ReminderStatus.ACTIVE,
+                Reminder.course_id.is_not(None),
+            )
+            .group_by(Reminder.course_id)
+        )
+        return {course_id: count for course_id, count in await self._session.execute(query)}
 
 
 class ReminderRepo:
@@ -75,6 +105,7 @@ class ReminderRepo:
         notes: str | None = None,
         course_id: int | None = None,
         source_text: str | None = None,
+        recurrence_rule: str | None = None,
     ) -> Reminder:
         reminder = Reminder(
             user_id=user_id,
@@ -85,6 +116,7 @@ class ReminderRepo:
             notes=notes,
             course_id=course_id,
             source_text=source_text,
+            recurrence_rule=recurrence_rule,
         )
         self._session.add(reminder)
         await self._session.flush()
@@ -96,7 +128,11 @@ class ReminderRepo:
     async def get_for_user(self, user_id: int, reminder_id: int) -> Reminder | None:
         """Like get(), but only if the reminder belongs to this user (stops users
         from touching each other's reminders by guessing ids)."""
-        query = select(Reminder).where(Reminder.id == reminder_id, Reminder.user_id == user_id)
+        query = (
+            select(Reminder)
+            .where(Reminder.id == reminder_id, Reminder.user_id == user_id)
+            .options(selectinload(Reminder.course))
+        )
         return await self._session.scalar(query)
 
     async def list_active(
@@ -105,11 +141,16 @@ class ReminderRepo:
         *,
         due_from: datetime | None = None,
         due_before: datetime | None = None,
+        course_id: int | None = None,
     ) -> Sequence[Reminder]:
         """Active reminders, soonest first, optionally within [due_from, due_before)."""
-        query = select(Reminder).where(
-            Reminder.user_id == user_id, Reminder.status == ReminderStatus.ACTIVE
+        query = (
+            select(Reminder)
+            .where(Reminder.user_id == user_id, Reminder.status == ReminderStatus.ACTIVE)
+            .options(selectinload(Reminder.course))  # so the course code can be shown
         )
+        if course_id is not None:
+            query = query.where(Reminder.course_id == course_id)
         if due_from is not None:
             query = query.where(Reminder.due_at_utc >= due_from)
         if due_before is not None:
@@ -119,6 +160,37 @@ class ReminderRepo:
     async def set_status(self, reminder: Reminder, status: ReminderStatus) -> None:
         reminder.status = status
         await self._session.flush()
+
+    # --- used by the scheduler for repeating reminders (scheduler/recurring.py) ---
+
+    async def due_repeating(self, now: datetime, limit: int = 100) -> Sequence[Reminder]:
+        """Active repeating reminders whose current date has passed (user loaded)."""
+        query = (
+            select(Reminder)
+            .where(
+                Reminder.status == ReminderStatus.ACTIVE,
+                Reminder.recurrence_rule.is_not(None),
+                Reminder.due_at_utc <= now,
+            )
+            .options(selectinload(Reminder.user))
+            .order_by(Reminder.due_at_utc)
+            .limit(limit)
+        )
+        return (await self._session.scalars(query)).all()
+
+    async def move_due(self, reminder_id: int, old_due: datetime, new_due: datetime) -> bool:
+        """Move the date, only if nobody moved it already. True if we did it.
+
+        Like AlertRepo.claim: one conditional UPDATE, so two schedulers can't
+        both move the same reminder (and create its alerts twice).
+        """
+        result = await self._session.execute(
+            update(Reminder)
+            .where(Reminder.id == reminder_id, Reminder.due_at_utc == old_due)
+            .values(due_at_utc=new_due)
+            .execution_options(synchronize_session=False)
+        )
+        return result.rowcount == 1
 
 
 class AlertRepo:
@@ -193,7 +265,10 @@ class AlertRepo:
         query = (
             select(Alert)
             .where(Alert.id == alert_id)
-            .options(selectinload(Alert.reminder).selectinload(Reminder.user))
+            .options(
+                selectinload(Alert.reminder).selectinload(Reminder.user),
+                selectinload(Alert.reminder).selectinload(Reminder.course),
+            )
         )
         return await self._session.scalar(query)
 

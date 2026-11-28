@@ -7,7 +7,9 @@ from zoneinfo import ZoneInfo
 
 from reminderbot.clock import Clock
 from reminderbot.core.alerts import DEFAULT_OFFSETS, compute_alert_times
+from reminderbot.core.courses import normalize_course_code
 from reminderbot.core.models import ReminderKind
+from reminderbot.core.recurrence import next_occurrence
 
 MAX_TITLE_LENGTH = 200
 SNOOZE_SHORT = timedelta(hours=1)
@@ -23,6 +25,8 @@ class NewReminder:
     alert_offsets: list[int]
     alert_times: list[datetime]
     source_text: str | None = None
+    course_code: str | None = None  # e.g. "DCIT 201"; the course is created if it's new
+    recurrence_rule: str | None = None  # e.g. "FREQ=WEEKLY;BYDAY=MO" (core/recurrence.py)
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,8 @@ class SavedReminder:
     due_at_utc: datetime
     kind: ReminderKind
     alert_times: list[datetime]
+    course_code: str | None = None
+    recurrence_rule: str | None = None
 
 
 @dataclass(frozen=True)
@@ -42,9 +48,17 @@ class ReminderInfo:
     title: str
     due_at_utc: datetime
     kind: ReminderKind
+    course_code: str | None = None
+    recurrence_rule: str | None = None
 
     def is_overdue(self, now: datetime) -> bool:
         return self.due_at_utc <= now
+
+
+@dataclass(frozen=True)
+class DoneResult:
+    info: ReminderInfo
+    next_due_utc: datetime | None = None  # set for a repeating reminder: its next date
 
 
 class ReminderStore(Protocol):
@@ -69,6 +83,10 @@ class ReminderStore(Protocol):
         self, user_id: int, due_before: datetime | None = None
     ) -> list[ReminderInfo]:
         """Active reminders, soonest first (so overdue ones come first)."""
+        ...
+
+    async def list_for_course(self, user_id: int, course_code: str) -> list[ReminderInfo]:
+        """Active reminders tagged with this course, soonest first."""
         ...
 
     async def add_alert(
@@ -96,6 +114,8 @@ class ReminderService:
         due_at_utc: datetime,
         kind: ReminderKind,
         source_text: str | None = None,
+        course_code: str | None = None,
+        recurrence_rule: str | None = None,
     ) -> SavedReminder:
         if not title.strip() or len(title) > MAX_TITLE_LENGTH:
             raise ValueError("title must be 1-200 characters")
@@ -112,14 +132,35 @@ class ReminderService:
                 alert_offsets=offsets,
                 alert_times=alert_times,
                 source_text=source_text,
+                # Checked here too, whatever the caller: only real codes become courses.
+                course_code=normalize_course_code(course_code),
+                recurrence_rule=recurrence_rule,
             )
         )
 
     async def delete(self, user_id: int, reminder_id: int) -> bool:
         return await self._store.delete(user_id, reminder_id)
 
-    async def done(self, user_id: int, reminder_id: int) -> ReminderInfo | None:
-        return await self._store.mark_done(user_id, reminder_id)
+    async def done(self, user_id: int, reminder_id: int, timezone: str) -> DoneResult | None:
+        """Mark it done. A repeating reminder isn't finished: it moves on to its next date."""
+        info = await self._store.get_active(user_id, reminder_id)
+        if info is None:
+            return None
+        if info.recurrence_rule is None:
+            done = await self._store.mark_done(user_id, reminder_id)
+            return None if done is None else DoneResult(done)
+
+        # Done early counts for this occurrence, so the next one comes after it.
+        after = max(self._clock.now(), info.due_at_utc)
+        next_due = next_occurrence(info.recurrence_rule, info.due_at_utc, timezone, after)
+        alert_times = compute_alert_times(
+            next_due, info.kind, self._clock.now(), _offsets_for(info.kind)
+        )
+        moved = await self._store.reschedule(user_id, reminder_id, next_due, alert_times)
+        return None if moved is None else DoneResult(info, next_due)
+
+    async def list_for_course(self, user_id: int, course_code: str) -> list[ReminderInfo]:
+        return await self._store.list_for_course(user_id, course_code)
 
     async def get(self, user_id: int, reminder_id: int) -> ReminderInfo | None:
         return await self._store.get_active(user_id, reminder_id)

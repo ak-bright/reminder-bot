@@ -31,3 +31,4 @@ class PendingKind(StrEnum):
 
     AWAIT_TIMEZONE = "await_timezone"  # user pressed "Other" and must type a timezone
     CLARIFY_REMINDER = "clarify_reminder"  # we asked "which day do you mean?" (core/clarify.py)
+    CONFIRM_PHOTO = "confirm_photo"  # tasks read from a photo, waiting for "Save all" (M7)

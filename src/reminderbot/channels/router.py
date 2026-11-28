@@ -5,11 +5,19 @@ through the Channel interface, so the same logic works on every channel and is
 easy to test with a fake channel.
 """
 
+from dataclasses import dataclass
+
 from reminderbot.channels.base import Button, Channel, IncomingEvent, parse_command
+from reminderbot.channels.courses import CourseCommands
+from reminderbot.channels.digest import DIGEST_PREFIX, DigestCommands
+from reminderbot.channels.export import ExportCommand
 from reminderbot.channels.manage import PICKERS, ReminderCommands
 from reminderbot.channels.natural import CLARIFY_PREFIX, NaturalLanguage
+from reminderbot.channels.photos import PHOTO_PREFIX, PhotoHandler
 from reminderbot.channels.replies import send_confirmation
 from reminderbot.clock import Clock
+from reminderbot.core.courses import CourseStore
+from reminderbot.core.digest import DigestStore
 from reminderbot.core.formatting import format_time
 from reminderbot.core.reminders import MAX_TITLE_LENGTH, ReminderService
 from reminderbot.core.timeparse import TimeParseError, parse_when, split_remind_args
@@ -34,6 +42,15 @@ def timezone_buttons(lang: str) -> list[list[Button]]:
     return [row, [Button(t("tz.button.other", lang), TZ_PREFIX + TZ_OTHER)]]
 
 
+@dataclass(frozen=True)
+class StudentFeatures:
+    """What the M7 features need. Optional, so older tests can leave it out."""
+
+    courses: CourseStore
+    digest: DigestStore
+    photos: PhotoHandler
+
+
 class Router:
     def __init__(
         self,
@@ -41,12 +58,20 @@ class Router:
         reminders: ReminderService,
         natural: NaturalLanguage,
         clock: Clock,
+        student: StudentFeatures | None = None,
     ) -> None:
         self._users = users
         self._reminders = reminders
         self._natural = natural  # plain-language messages (M4)
         self._manage = ReminderCommands(reminders, natural, clock)  # /list, /done, ... (M5)
         self._clock = clock
+        # M7: /courses, /digest, /export and photos.
+        self._export = ExportCommand(reminders, clock)
+        self._courses = self._digest = self._photos = None
+        if student is not None:
+            self._courses = CourseCommands(student.courses, reminders, self._manage)
+            self._digest = DigestCommands(student.digest, clock)
+            self._photos = student.photos
 
     async def handle(self, event: IncomingEvent, channel: Channel) -> None:
         user = await self._users.get_or_create(
@@ -59,10 +84,22 @@ class Router:
             user=event.channel_user_id,
             text_len=len(event.text),
             is_button=event.button_data is not None,
+            has_image=event.image is not None,
+            forwarded=event.forwarded,
         )
 
         if event.button_data is not None:
             await self._on_button(event, user, channel)
+            return
+        if event.image is not None:
+            if self._photos is None:
+                await channel.send_message(event.chat_id, t("photo.not_available", user.language))
+            else:
+                await self._photos.on_photo(event, user, channel)
+            return
+        if event.forwarded:
+            # Forwarded text is an announcement to read, never a command or an answer.
+            await self._natural.on_text(event, user, channel)
             return
 
         command, args = parse_command(event.text)
@@ -80,6 +117,12 @@ class Router:
             )
         elif command in PICKERS:  # done, delete, edit
             await self._manage.on_pick(event, user, channel, action=command)
+        elif command == "export":
+            await self._export.on_command(event, user, channel)
+        elif command == "courses" and self._courses is not None:
+            await self._courses.on_command(event, user, channel, args)
+        elif command == "digest" and self._digest is not None:
+            await self._digest.on_command(event, user, channel, args)
         elif command is not None:
             await channel.send_message(event.chat_id, t("command.unknown", user.language))
         elif user.awaiting_timezone:
@@ -107,6 +150,12 @@ class Router:
             return  # done / delete / edit / snooze
         if data.startswith(CLARIFY_PREFIX):
             await self._natural.on_button(event, user, channel, data.removeprefix(CLARIFY_PREFIX))
+            return
+        if data.startswith(PHOTO_PREFIX) and self._photos is not None:
+            await self._photos.on_button(event, user, channel, data.removeprefix(PHOTO_PREFIX))
+            return
+        if data.startswith(DIGEST_PREFIX) and self._digest is not None:
+            await self._digest.on_button(event, user, channel, data.removeprefix(DIGEST_PREFIX))
             return
         if not data.startswith(TZ_PREFIX):
             log.warning("unknown_button", data_len=len(data))

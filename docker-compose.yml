@@ -1,0 +1,35 @@
+# The bot plus a Postgres database.   Start:  docker compose up -d --build
+#                                       Logs:   docker compose logs -f bot
+# Secrets (TELEGRAM_BOT_TOKEN, ANTHROPIC_API_KEY, ...) come from your .env file.
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: reminderbot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: reminderbot
+    volumes:
+      - db-data:/var/lib/postgresql/data  # the data survives restarts and rebuilds
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reminderbot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  bot:
+    build: .
+    restart: unless-stopped  # comes back after a crash or a server reboot
+    env_file: .env
+    environment:
+      # Overrides the SQLite URL from .env: in Docker we use the Postgres above.
+      DATABASE_URL: postgresql+asyncpg://reminderbot:${POSTGRES_PASSWORD:-change-me}@db:5432/reminderbot
+      LOG_JSON: "true"
+    ports:
+      - "8080:8080"  # /health (and the webhook, behind your HTTPS proxy)
+    depends_on:
+      db:
+        condition: service_healthy  # wait until Postgres accepts connections
+
+volumes:
+  db-data:
